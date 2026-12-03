@@ -104,7 +104,7 @@ test("pending imports, approvals, remote Django publications and status errors a
   const { operator } = await setup(true, remote)
   const imported = createJob({ entityName: "Voyage", filename: "fixture.csv", author: "fixture" })
   const approved = createApproveJob({ batchId: 1, batchTitle: "fixture", total: 1 })
-  expect(await operator.status()).toMatchObject({ activeImports: 1, activeApprovals: 1 })
+  expect(await operator.status()).toMatchObject({ activeImports: 1, activeApprovals: 1, publicationWorkersVerified: true })
   await expect(operator.checkpoint(identity)).rejects.toThrow("not drained")
   failJob(imported.jobId, "fixture failed")
   completeApproveJob(approved.jobId, { changed: 1, skipped: 0, failed: 0 } as any)

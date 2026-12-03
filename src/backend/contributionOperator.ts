@@ -144,6 +144,7 @@ export class ContributionOperator {
       activeApprovals: activeApprovalCount(),
       activeWrites: this.requests.size,
       activePublications: remote + [...this.requests.values()].filter((request) => request.publication).length,
+      publicationWorkersVerified: this.enabled,
       checkpointReady: this.checkpointValid && !this.checkpointing,
       checkpoint: this.checkpointReceipt
     }
