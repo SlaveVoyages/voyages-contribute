@@ -52,6 +52,7 @@ import { areMatch, isExactEntityRef } from "../models/changeSets"
 import { createMediaStorage, MediaStorage } from "./mediaStorage"
 import { serviceAuthorization, validateServingConfig } from "./runtimeConfig"
 import { reconcilePublicationResponse } from "./publicationResponse"
+import { createContributionOperator, operatorApp } from "./contributionOperator"
 
 // Load environment variables
 dotenv.config()
@@ -107,6 +108,15 @@ const VOYAGES_SERVER_URL =
   process.env.VOYAGES_SERVER_URL || "http://127.0.0.1:8000"
 const VOYAGES_API_DATA_URL = `${VOYAGES_SERVER_URL}/contrib/data`
 const SERVICE_AUTHORIZATION = serviceAuthorization(process.env.CONTRIB_SERVICE_TOKEN)
+
+const operator = createContributionOperator(process.env, async () => {
+  const response = await fetch(`${VOYAGES_SERVER_URL}/contrib/operations/publications`, {
+    headers: { Authorization: SERVICE_AUTHORIZATION }, signal: AbortSignal.timeout(10_000)
+  })
+  if (!response.ok) throw new Error("Publication drain status unavailable")
+  const body = await response.json()
+  return body.pending
+})
 
 // Configure multer for file uploads
 const uploadDir = process.env.MEDIA_UPLOAD_FOLDER || "./uploads"
@@ -196,6 +206,7 @@ const inferMediaTypeFromMime = (
 }
 
 // Middleware
+app.use(operator.guard)
 app.use(cors())
 app.use(express.json())
 app.use(morgan("dev"))
@@ -280,7 +291,7 @@ app.get("/", (_, res) => {
 app.get("/health/live", (_, res) => { res.json({ status: "ok" }) })
 app.get("/health/ready", async (_, res) => {
   try {
-    if (!AppDataSource.isInitialized) throw new Error("Database not initialized")
+    if (!AppDataSource.isInitialized || !operator.ready) throw new Error("Application not initialized")
     await AppDataSource.query("SELECT 1")
     res.json({ status: "ready" })
   } catch {
@@ -681,7 +692,7 @@ const getAuthorFromRequest = (
   return { author: name || email, authorEmail: email }
 }
 
-app.delete("/contributions/wip/:id", authenticateJWT, async (req, res) => {
+app.delete("/contributions/wip/:id", authenticateJWT, operator.track(async (req, res) => {
   try {
     // Fetch the contribution to match author and status.
     const existing = await dbService.getContribution(req.params.id)
@@ -714,7 +725,7 @@ app.delete("/contributions/wip/:id", authenticateJWT, async (req, res) => {
     console.error("Error deleting WIP contributions:", error)
     res.status(500).json({ error: "Failed to delete WIP contributions" })
   }
-})
+}))
 
 // Create new/replace contribution
 /**
@@ -745,7 +756,7 @@ const mayActOnContribution = (
   return isAuthorOf(req, contribution)
 }
 
-app.post("/contributions", authenticateJWT, async (req, res) => {
+app.post("/contributions", authenticateJWT, operator.track(async (req, res) => {
   try {
     const author = getAuthorFromRequest(req)
     if (!author) {
@@ -817,7 +828,7 @@ app.post("/contributions", authenticateJWT, async (req, res) => {
     console.error("Error creating contribution:", error)
     res.status(500).json({ error: "Failed to create contribution" })
   }
-})
+}))
 
 // The statuses a request may name. Published is one of them, but only of a
 // contribution that already is published: that is how a decision comment is
@@ -862,7 +873,7 @@ const statusChangeDeps = {
 app.patch(
   "/contributions/:id/change_status",
   authenticateJWT,
-  async (req, res) => {
+  operator.track(async (req, res) => {
     try {
       const { status } = req.body
       if (invalidStatus(status)) {
@@ -911,10 +922,10 @@ app.patch(
         details: (error as Error).message
       })
     }
-  }
+  })
 )
 
-app.patch("/contributions/bulk-status", authenticateJWT, async (req, res) => {
+app.patch("/contributions/bulk-status", authenticateJWT, operator.track(async (req, res) => {
   try {
     const { contributionIds, status, decisionComments } = req.body
     if (invalidStatus(status)) {
@@ -950,14 +961,14 @@ app.patch("/contributions/bulk-status", authenticateJWT, async (req, res) => {
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Bulk-delete contributions from the editorial table. Editor-only
 app.post(
   "/contributions/bulk-delete",
   authenticateJWT,
   requireEditor,
-  async (req, res) => {
+  operator.track(async (req, res) => {
     try {
       const plan = planBulkStatus(req.body?.contributionIds, "delete")
       if (plan.kind === "refused") {
@@ -1017,7 +1028,7 @@ app.post(
         details: (error as Error).message
       })
     }
-  }
+  })
 )
 
 // Add review to contribution
@@ -1030,7 +1041,7 @@ app.post(
   "/contributions/:id/add_review",
   authenticateJWT,
   requireEditor,
-  async (req, res) => {
+  operator.track(async (req, res) => {
     try {
       const { changeSet } = req.body
       // Validate required fields
@@ -1068,7 +1079,7 @@ app.post(
         details: (error as Error).message
       })
     }
-  }
+  })
 )
 
 // Upload media for contribution
@@ -1076,7 +1087,7 @@ app.post(
   "/contributions/:id/upload_media",
   authenticateJWT,
   upload.single("file"),
-  async (req, res) => {
+  operator.track(async (req, res) => {
     let uncommittedKey: string | undefined
     try {
       const contributionId = req.params.id
@@ -1184,7 +1195,7 @@ app.post(
         console.error("Failed to remove temporary media upload", error)
       })
     }
-  }
+  })
 )
 
 // Reads use the same ownership boundary as the contribution, never a public
@@ -1224,7 +1235,7 @@ app.get("/media/:mediaId", authenticateJWT, async (req, res) => {
 })
 
 // Delete media from contribution
-app.delete("/media/:mediaId", authenticateJWT, async (req, res) => {
+app.delete("/media/:mediaId", authenticateJWT, operator.track(async (req, res) => {
   try {
     const mediaId = Number(req.params.mediaId)
     if (!Number.isSafeInteger(mediaId) || mediaId <= 0) {
@@ -1266,10 +1277,10 @@ app.delete("/media/:mediaId", authenticateJWT, async (req, res) => {
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Create publication batch
-app.post("/create_batch", authenticateJWT, requireEditor, async (req, res) => {
+app.post("/create_batch", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   try {
     const { title, comments } = req.body
     // Validate required fields
@@ -1301,10 +1312,10 @@ app.post("/create_batch", authenticateJWT, requireEditor, async (req, res) => {
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Edit publication batch (rename and/or update comments)
-app.patch("/edit_batch", authenticateJWT, requireEditor, async (req, res) => {
+app.patch("/edit_batch", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   try {
     const { id, title, comments } = req.body
     if (id === undefined) {
@@ -1366,9 +1377,9 @@ app.patch("/edit_batch", authenticateJWT, requireEditor, async (req, res) => {
       details: (error as Error).message
     })
   }
-})
+}))
 
-app.delete("/batches/:id", authenticateJWT, requireEditor, async (req, res) => {
+app.delete("/batches/:id", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   // Two modes, chosen by the editor in the remove-batch dialog:
   //  - default: unassign the batch's contributions and delete the batch (they
   //    survive, back in the pool).
@@ -1409,7 +1420,7 @@ app.delete("/batches/:id", authenticateJWT, requireEditor, async (req, res) => {
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Bulk-approve a whole batch without enumerating its contributions in the
 // browser. A batch can hold thousands, and accepting them one at a time can
@@ -1418,7 +1429,7 @@ app.delete("/batches/:id", authenticateJWT, requireEditor, async (req, res) => {
 // eligible (Submitted) contributions are gathered server-side and run through
 // the same acceptance path as the per-row bulk decision, so readiness gating
 // still reports the not-ready ones as refused rather than accepting them.
-app.post("/batches/:id/approve", authenticateJWT, requireEditor, async (req, res) => {
+app.post("/batches/:id/approve", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   try {
     // Parse the whole segment: parseInt would accept "1junk"/"1.5" and act on
     // batch 1, starting a destructive job the path never named.
@@ -1499,7 +1510,7 @@ app.post("/batches/:id/approve", authenticateJWT, requireEditor, async (req, res
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Poll a batch-approve job started above.
 app.get(
@@ -1517,7 +1528,7 @@ app.get(
 )
 
 // Assign contribution to batch
-app.patch("/assign_to_batch", authenticateJWT, requireEditor, async (req, res) => {
+app.patch("/assign_to_batch", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   try {
     const { contribution_id, batch_id } = req.body
     // Validate required fields
@@ -1550,7 +1561,7 @@ app.patch("/assign_to_batch", authenticateJWT, requireEditor, async (req, res) =
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Get batches by status
 // A batch carries its contributions and their change sets, so listing one
@@ -1622,7 +1633,7 @@ const describeBatchComposition = (
 }
 
 // Publish contributions or batches
-app.post("/publish", authenticateJWT, requireEditor, async (req, res) => {
+app.post("/publish", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   try {
     const { id, mode } = req.body
     // Validate required fields
@@ -1777,10 +1788,10 @@ app.post("/publish", authenticateJWT, requireEditor, async (req, res) => {
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Poll publication status
-app.post("/publish_poll/:pub_id", authenticateJWT, requireEditor, async (req, res) => {
+app.post("/publish_poll/:pub_id", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   try {
     const { pub_id } = req.params
     const pubRes = await fetch(
@@ -1803,7 +1814,7 @@ app.post("/publish_poll/:pub_id", authenticateJWT, requireEditor, async (req, re
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Delete contribution
 // app.delete("/contributions/:id", authenticateJWT, async (req, res) => {
@@ -1953,7 +1964,8 @@ export const startServer = async () => {
         getAuthorFromRequest,
         dbService,
         resolver,
-        uploadDir
+        uploadDir,
+        operator
       })
     )
 
@@ -1961,9 +1973,30 @@ export const startServer = async () => {
     // router) so it sees their errors too.
     app.use(errorHandler)
 
-    // Start Express server
-    app.listen(PORT, () => {
+    // Restore receipts before accepting traffic. A closed projected latch stays
+    // closed even when Kubernetes replaces this process.
+    await operator.initialize()
+    const privateServer = operator.enabled
+      ? operatorApp(operator, process.env.CONTRIB_OPERATOR_TOKEN!).listen(3001, "127.0.0.1")
+      : undefined
+    const server = app.listen(PORT, () => {
       console.log(`Server running on port ${PORT}`)
+    })
+    let shuttingDown = false
+    process.on("SIGTERM", () => {
+      if (shuttingDown) return
+      shuttingDown = true
+      void (async () => {
+        try {
+          await operator.drainForShutdown()
+          await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
+          privateServer?.close()
+          await AppDataSource.destroy()
+        } catch {
+          console.error("Contribution shutdown could not safely drain; no successful checkpoint claimed")
+          process.exit(1)
+        }
+      })()
     })
   } catch (error) {
     console.error("Failed to start server:", error)
