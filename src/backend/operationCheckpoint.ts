@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3"
+import { GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from "@aws-sdk/client-s3"
 import { JobState } from "./jobManager"
 import { ApproveJobState } from "./batchApproveJobs"
 import { validateTerminalRecords } from "./terminalJobs"
@@ -67,6 +67,14 @@ export class S3CheckpointStore implements CheckpointStore {
     } catch (error) {
       // A new environment has no receipts. Access/network errors must fail closed.
       if ((error as Error).name === "NoSuchKey") return null
+      if ((error as Error).name === "AccessDenied") {
+        // Prefix-restricted ListBucket can make a missing key look forbidden.
+        // Prove absence by listing only the exact restart-pointer prefix; never
+        // treat a forbidden existing checkpoint as an empty first boot.
+        const key = mediaObjectKey(this.prefix, "latest.json")
+        const listed = await this.client.send(new ListObjectsV2Command({ Bucket: this.bucket, Prefix: key, MaxKeys: 2 }))
+        if (!listed.IsTruncated && !(listed.Contents ?? []).some((object) => object.Key === key)) return null
+      }
       throw error
     }
     const body = await response.Body?.transformToString()
