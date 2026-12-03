@@ -1,5 +1,6 @@
 import { randomUUID } from "crypto"
 import { BulkStatusOutcome } from "./statusChange"
+import { JOB_RETENTION_MS, isTerminal, terminalRecords, restoreTerminalRecords } from "./terminalJobs"
 
 /**
  * In-memory job manager for batch bulk-approve operations.
@@ -11,9 +12,8 @@ import { BulkStatusOutcome } from "./statusChange"
  * bulk-import flow, but kept separate from that job manager because the result
  * it carries (a status-change tally) is not an import result.
  *
- * Caveats, as with the import jobs: kept in a module-level Map, lost on restart,
- * and not visible across replicas. Terminal jobs are evicted lazily after
- * JOB_RETENTION_MS.
+ * Active jobs are process-local and must drain before replacement. The operator
+ * checkpoints terminal receipts, which are evicted after JOB_RETENTION_MS.
  */
 
 export type ApproveJobStatus = "pending" | "running" | "failed" | "completed"
@@ -31,9 +31,11 @@ export interface ApproveJobState {
   failureReason?: string
 }
 
-const JOB_RETENTION_MS = 24 * 60 * 60 * 1000 // 24h after finishedAt
-
 const jobs = new Map<string, ApproveJobState>()
+
+export const activeApprovalCount = (): number => [...jobs.values()].filter((job) => !isTerminal(job)).length
+export const terminalApprovalJobs = (): ApproveJobState[] => terminalRecords(jobs)
+export const restoreApprovalJobs = (records: ApproveJobState[]): void => restoreTerminalRecords(jobs, records)
 
 const evictExpired = (now: number) => {
   for (const [id, job] of jobs) {

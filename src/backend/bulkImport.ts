@@ -1,4 +1,5 @@
-import { Router, Request, Response, NextFunction } from "express"
+import type { ContributionOperator } from "./contributionOperator"
+import { Router, Request, Response, NextFunction, RequestHandler } from "express"
 import multer from "multer"
 import path from "path"
 import fs from "fs/promises"
@@ -37,6 +38,7 @@ type AuthenticateJWT = (
 ) => Promise<void> | void
 
 interface BulkImportDeps {
+  operator?: ContributionOperator
   authenticateJWT: AuthenticateJWT
   getAuthorFromRequest: (
     req: Request
@@ -470,6 +472,7 @@ export const createBulkImportRouter = (deps: BulkImportDeps): Router => {
   const { authenticateJWT, getAuthorFromRequest, dbService, resolver, uploadDir } =
     deps
   const router = Router()
+  const track = (handler: RequestHandler) => deps.operator?.track(handler) ?? handler
 
   const csvDiskStorage = multer.diskStorage({
     destination: async (_req, _file, cb) => {
@@ -504,7 +507,7 @@ export const createBulkImportRouter = (deps: BulkImportDeps): Router => {
     // memory under the 100MB CSV limit would buffer the entire upload in RAM
     // per concurrent request. Disk + unlink-in-finally is the cheap fix.
     wrapMulter(csvDiskUpload.single("file")),
-    async (req: Request, res: Response) => {
+    track(async (req: Request, res: Response) => {
       const filePath = req.file?.path
       try {
         const { entityName } = req.params
@@ -560,7 +563,7 @@ export const createBulkImportRouter = (deps: BulkImportDeps): Router => {
           await fs.unlink(filePath).catch(() => {})
         }
       }
-    }
+    })
   )
 
   router.post(
@@ -568,7 +571,7 @@ export const createBulkImportRouter = (deps: BulkImportDeps): Router => {
     authenticateJWT,
     requireEditor,
     wrapMulter(csvDiskUpload.single("file")),
-    async (req: Request, res: Response) => {
+    track(async (req: Request, res: Response) => {
       const { entityName } = req.params
       const cleanup = async () => {
         if (req.file?.path) {
@@ -633,7 +636,7 @@ export const createBulkImportRouter = (deps: BulkImportDeps): Router => {
         resolver
       })
       res.status(202).json({ jobId: job.jobId })
-    }
+    })
   )
 
   router.get(
