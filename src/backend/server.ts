@@ -5,7 +5,7 @@ import express, {
   ErrorRequestHandler
 } from "express"
 import { initDatabase, DatabaseService, AppDataSource } from "./db"
-import { ensureDatabaseExists, prepareSchema, readMigrationMode } from "./schema"
+import { ensureDatabaseExists, migrationStatus, prepareSchema, readMigrationMode } from "./schema"
 import { jwtVerify, createRemoteJWKSet } from "jose"
 import dotenv from "dotenv"
 import cors from "cors"
@@ -24,6 +24,7 @@ import { fetchEntities } from "./entityFetch"
 import multer from "multer"
 import path from "path"
 import fs from "fs/promises"
+import { pipeline } from "node:stream/promises"
 import { foldCombinedChanges } from "../models"
 import { randomUUID } from "crypto"
 import { createBulkImportRouter } from "./bulkImport"
@@ -48,6 +49,10 @@ import {
   markApproveRunning
 } from "./batchApproveJobs"
 import { areMatch, isExactEntityRef } from "../models/changeSets"
+import { createMediaStorage, MediaStorage } from "./mediaStorage"
+import { serviceAuthorization, validateServingConfig } from "./runtimeConfig"
+import { reconcilePublicationResponse } from "./publicationResponse"
+import { createContributionOperator, operatorApp } from "./contributionOperator"
 
 // Load environment variables
 dotenv.config()
@@ -102,27 +107,37 @@ const JWKS = SUPABASE_JWKS_URL
 const VOYAGES_SERVER_URL =
   process.env.VOYAGES_SERVER_URL || "http://127.0.0.1:8000"
 const VOYAGES_API_DATA_URL = `${VOYAGES_SERVER_URL}/contrib/data`
-const VOYAGES_API_AUTH_TOKEN = process.env.VOYAGES_API_AUTH_TOKEN || ""
+const SERVICE_AUTHORIZATION = serviceAuthorization(process.env.CONTRIB_SERVICE_TOKEN)
+
+const operator = createContributionOperator(process.env, async () => {
+  const response = await fetch(`${VOYAGES_SERVER_URL}/contrib/operations/publications`, {
+    headers: { Authorization: SERVICE_AUTHORIZATION }, signal: AbortSignal.timeout(10_000)
+  })
+  if (!response.ok) throw new Error("Publication drain status unavailable")
+  const body = await response.json()
+  return body.pending
+})
 
 // Configure multer for file uploads
 const uploadDir = process.env.MEDIA_UPLOAD_FOLDER || "./uploads"
+const mediaTempDir = path.join(uploadDir, ".tmp")
+let mediaStorage: MediaStorage
 
 // Ensure upload directory exists
 const ensureUploadDir = async () => {
   try {
-    await fs.access(uploadDir)
+    await fs.access(mediaTempDir)
   } catch {
-    await fs.mkdir(uploadDir, { recursive: true })
+    await fs.mkdir(mediaTempDir, { recursive: true })
   }
 }
 
 const unlinkMediaFiles = async (files: string[]): Promise<void> => {
   for (const file of files) {
-    const filePath = path.join(uploadDir, file)
     try {
-      await fs.unlink(filePath)
+      await mediaStorage.delete(file)
     } catch (error) {
-      console.warn(`Failed to delete file ${filePath}:`, error)
+      console.warn(`Failed to delete media ${file}:`, error)
     }
   }
 }
@@ -131,14 +146,13 @@ const unlinkMediaFiles = async (files: string[]): Promise<void> => {
 const storage = multer.diskStorage({
   destination: async (_req, _file, cb) => {
     await ensureUploadDir()
-    cb(null, uploadDir)
+    cb(null, mediaTempDir)
   },
   filename: (_req, file, cb) => {
-    // Generate unique filename: timestamp_originalname
-    const timestamp = Date.now()
-    const ext = path.extname(file.originalname)
-    const nameWithoutExt = path.basename(file.originalname, ext)
-    const safeFilename = `${timestamp}_${nameWithoutExt}${ext}`
+    // Never put user-supplied paths or names in storage keys.
+    const extension = path.extname(file.originalname).toLowerCase()
+    const ext = /^\.[a-z0-9]{1,10}$/.test(extension) ? extension : ""
+    const safeFilename = `${randomUUID()}${ext}`
     cb(null, safeFilename)
   }
 })
@@ -192,6 +206,7 @@ const inferMediaTypeFromMime = (
 }
 
 // Middleware
+app.use(operator.guard)
 app.use(cors())
 app.use(express.json())
 app.use(morgan("dev"))
@@ -271,6 +286,17 @@ const authenticateJWT = async (
 // Routes
 app.get("/", (_, res) => {
   res.json({ message: "Contributions API running" })
+})
+
+app.get("/health/live", (_, res) => { res.json({ status: "ok" }) })
+app.get("/health/ready", async (_, res) => {
+  try {
+    if (!AppDataSource.isInitialized || !operator.ready) throw new Error("Application not initialized")
+    await AppDataSource.query("SELECT 1")
+    res.json({ status: "ready" })
+  } catch {
+    res.status(503).json({ status: "unavailable" })
+  }
 })
 
 // Hard upper bound on `limit`, which bounds the rows each page loads with
@@ -666,7 +692,7 @@ const getAuthorFromRequest = (
   return { author: name || email, authorEmail: email }
 }
 
-app.delete("/contributions/wip/:id", authenticateJWT, async (req, res) => {
+app.delete("/contributions/wip/:id", authenticateJWT, operator.track(async (req, res) => {
   try {
     // Fetch the contribution to match author and status.
     const existing = await dbService.getContribution(req.params.id)
@@ -699,7 +725,7 @@ app.delete("/contributions/wip/:id", authenticateJWT, async (req, res) => {
     console.error("Error deleting WIP contributions:", error)
     res.status(500).json({ error: "Failed to delete WIP contributions" })
   }
-})
+}))
 
 // Create new/replace contribution
 /**
@@ -730,7 +756,7 @@ const mayActOnContribution = (
   return isAuthorOf(req, contribution)
 }
 
-app.post("/contributions", authenticateJWT, async (req, res) => {
+app.post("/contributions", authenticateJWT, operator.track(async (req, res) => {
   try {
     const author = getAuthorFromRequest(req)
     if (!author) {
@@ -802,7 +828,7 @@ app.post("/contributions", authenticateJWT, async (req, res) => {
     console.error("Error creating contribution:", error)
     res.status(500).json({ error: "Failed to create contribution" })
   }
-})
+}))
 
 // The statuses a request may name. Published is one of them, but only of a
 // contribution that already is published: that is how a decision comment is
@@ -847,7 +873,7 @@ const statusChangeDeps = {
 app.patch(
   "/contributions/:id/change_status",
   authenticateJWT,
-  async (req, res) => {
+  operator.track(async (req, res) => {
     try {
       const { status } = req.body
       if (invalidStatus(status)) {
@@ -896,10 +922,10 @@ app.patch(
         details: (error as Error).message
       })
     }
-  }
+  })
 )
 
-app.patch("/contributions/bulk-status", authenticateJWT, async (req, res) => {
+app.patch("/contributions/bulk-status", authenticateJWT, operator.track(async (req, res) => {
   try {
     const { contributionIds, status, decisionComments } = req.body
     if (invalidStatus(status)) {
@@ -935,14 +961,14 @@ app.patch("/contributions/bulk-status", authenticateJWT, async (req, res) => {
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Bulk-delete contributions from the editorial table. Editor-only
 app.post(
   "/contributions/bulk-delete",
   authenticateJWT,
   requireEditor,
-  async (req, res) => {
+  operator.track(async (req, res) => {
     try {
       const plan = planBulkStatus(req.body?.contributionIds, "delete")
       if (plan.kind === "refused") {
@@ -1002,7 +1028,7 @@ app.post(
         details: (error as Error).message
       })
     }
-  }
+  })
 )
 
 // Add review to contribution
@@ -1015,7 +1041,7 @@ app.post(
   "/contributions/:id/add_review",
   authenticateJWT,
   requireEditor,
-  async (req, res) => {
+  operator.track(async (req, res) => {
     try {
       const { changeSet } = req.body
       // Validate required fields
@@ -1053,7 +1079,7 @@ app.post(
         details: (error as Error).message
       })
     }
-  }
+  })
 )
 
 // Upload media for contribution
@@ -1061,7 +1087,8 @@ app.post(
   "/contributions/:id/upload_media",
   authenticateJWT,
   upload.single("file"),
-  async (req, res) => {
+  operator.track(async (req, res) => {
+    let uncommittedKey: string | undefined
     try {
       const contributionId = req.params.id
       const uploadedFile = req.file
@@ -1096,6 +1123,8 @@ app.post(
         })
         return
       }
+      await mediaStorage.put(uploadedFile.filename, uploadedFile.path, uploadedFile.mimetype)
+      uncommittedKey = uploadedFile.filename
       const mediaData = {
         type,
         file: uploadedFile.filename, // Store the generated filename
@@ -1115,6 +1144,7 @@ app.post(
         res.status(404).json({ error: "Contribution not found" })
         return
       }
+      uncommittedKey = undefined
       res.status(201).json({
         contribution: updatedContribution,
         uploadedFile: {
@@ -1155,15 +1185,60 @@ app.post(
         error: "Failed to upload media",
         details: (error as Error).message
       })
+    } finally {
+      if (uncommittedKey) {
+        await mediaStorage.delete(uncommittedKey).catch((error) => {
+          console.error("Failed to clean up uncommitted media", error)
+        })
+      }
+      if (req.file) await fs.rm(req.file.path, { force: true }).catch((error) => {
+        console.error("Failed to remove temporary media upload", error)
+      })
     }
-  }
+  })
 )
 
-// Delete media from contribution
-app.delete("/media/:mediaId", authenticateJWT, async (req, res) => {
+// Reads use the same ownership boundary as the contribution, never a public
+// bucket URL or a bearer token embedded in a query string.
+app.get("/media/:mediaId", authenticateJWT, async (req, res) => {
   try {
-    const mediaId = parseInt(req.params.mediaId)
-    if (isNaN(mediaId)) {
+    const mediaId = Number(req.params.mediaId)
+    if (!Number.isSafeInteger(mediaId) || mediaId <= 0) {
+      res.status(400).json({ error: "Invalid media ID" })
+      return
+    }
+    const media = await dbService.getMediaById(mediaId)
+    if (!media) {
+      res.status(404).json({ error: "Media not found" })
+      return
+    }
+    if (!isAuthorOf(req, media.contribution) && !hasEditorRole((req as any).user?.app_metadata)) {
+      res.status(403).json({ error: "You cannot read media from contributions made by others" })
+      return
+    }
+    const stored = await mediaStorage.get(media.file)
+    res.setHeader("Content-Type", stored.contentType)
+    res.setHeader("Content-Disposition", `attachment; filename="${media.file}"`)
+    res.setHeader("X-Content-Type-Options", "nosniff")
+    res.setHeader("Cache-Control", "private, no-store")
+    if (stored.length !== undefined) res.setHeader("Content-Length", stored.length)
+    await pipeline(stored.body, res)
+  } catch (error) {
+    if (res.headersSent) {
+      res.destroy()
+      return
+    }
+    const failure = error as { name?: string; code?: string }
+    const missing = failure.name === "NoSuchKey" || failure.code === "ENOENT"
+    res.status(missing ? 404 : 500).json({ error: missing ? "Media not found" : "Failed to read media" })
+  }
+})
+
+// Delete media from contribution
+app.delete("/media/:mediaId", authenticateJWT, operator.track(async (req, res) => {
+  try {
+    const mediaId = Number(req.params.mediaId)
+    if (!Number.isSafeInteger(mediaId) || mediaId <= 0) {
       res.status(400).json({
         error: "Invalid media ID",
         details: "Media ID must be a number"
@@ -1182,14 +1257,9 @@ app.delete("/media/:mediaId", authenticateJWT, async (req, res) => {
       })
       return
     }
-    // Delete the file from disk
-    const filePath = path.join(uploadDir, media.file)
-    try {
-      await fs.unlink(filePath)
-    } catch (error) {
-      console.warn(`Failed to delete file ${filePath}:`, error)
-      // Continue with database deletion even if file deletion fails
-    }
+    // Retain the database reference if storage is unavailable, so a retry can
+    // finish deletion instead of silently orphaning a private object.
+    await mediaStorage.delete(media.file)
     // Delete from database
     const success = await dbService.removeMedia(mediaId)
     if (!success) {
@@ -1207,10 +1277,10 @@ app.delete("/media/:mediaId", authenticateJWT, async (req, res) => {
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Create publication batch
-app.post("/create_batch", authenticateJWT, requireEditor, async (req, res) => {
+app.post("/create_batch", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   try {
     const { title, comments } = req.body
     // Validate required fields
@@ -1242,10 +1312,10 @@ app.post("/create_batch", authenticateJWT, requireEditor, async (req, res) => {
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Edit publication batch (rename and/or update comments)
-app.patch("/edit_batch", authenticateJWT, requireEditor, async (req, res) => {
+app.patch("/edit_batch", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   try {
     const { id, title, comments } = req.body
     if (id === undefined) {
@@ -1307,9 +1377,9 @@ app.patch("/edit_batch", authenticateJWT, requireEditor, async (req, res) => {
       details: (error as Error).message
     })
   }
-})
+}))
 
-app.delete("/batches/:id", authenticateJWT, requireEditor, async (req, res) => {
+app.delete("/batches/:id", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   // Two modes, chosen by the editor in the remove-batch dialog:
   //  - default: unassign the batch's contributions and delete the batch (they
   //    survive, back in the pool).
@@ -1350,7 +1420,7 @@ app.delete("/batches/:id", authenticateJWT, requireEditor, async (req, res) => {
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Bulk-approve a whole batch without enumerating its contributions in the
 // browser. A batch can hold thousands, and accepting them one at a time can
@@ -1359,7 +1429,7 @@ app.delete("/batches/:id", authenticateJWT, requireEditor, async (req, res) => {
 // eligible (Submitted) contributions are gathered server-side and run through
 // the same acceptance path as the per-row bulk decision, so readiness gating
 // still reports the not-ready ones as refused rather than accepting them.
-app.post("/batches/:id/approve", authenticateJWT, requireEditor, async (req, res) => {
+app.post("/batches/:id/approve", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   try {
     // Parse the whole segment: parseInt would accept "1junk"/"1.5" and act on
     // batch 1, starting a destructive job the path never named.
@@ -1440,7 +1510,7 @@ app.post("/batches/:id/approve", authenticateJWT, requireEditor, async (req, res
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Poll a batch-approve job started above.
 app.get(
@@ -1458,7 +1528,7 @@ app.get(
 )
 
 // Assign contribution to batch
-app.patch("/assign_to_batch", authenticateJWT, requireEditor, async (req, res) => {
+app.patch("/assign_to_batch", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   try {
     const { contribution_id, batch_id } = req.body
     // Validate required fields
@@ -1491,7 +1561,7 @@ app.patch("/assign_to_batch", authenticateJWT, requireEditor, async (req, res) =
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Get batches by status
 // A batch carries its contributions and their change sets, so listing one
@@ -1563,7 +1633,7 @@ const describeBatchComposition = (
 }
 
 // Publish contributions or batches
-app.post("/publish", authenticateJWT, requireEditor, async (req, res) => {
+app.post("/publish", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   try {
     const { id, mode } = req.body
     // Validate required fields
@@ -1693,7 +1763,8 @@ app.post("/publish", authenticateJWT, requireEditor, async (req, res) => {
     const pubRes = await fetch(`${VOYAGES_SERVER_URL}/contrib/publish_batch`, {
       method: "POST",
       headers: {
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
+        Authorization: SERVICE_AUTHORIZATION
       },
       body: JSON.stringify({
         key: `${id}_${mode}`,
@@ -1701,8 +1772,15 @@ app.post("/publish", authenticateJWT, requireEditor, async (req, res) => {
         contribution_ids: contributions.map((c) => c.id)
       })
     })
-    // forward the response.
-    res.status(pubRes.status).json({ ...(await pubRes.json()), validation })
+    const response = await reconcilePublicationResponse({
+      status: pubRes.status,
+      body: await pubRes.json(),
+      publicationKey: `${id}_${mode}`,
+      phase: "publish",
+      publishedBy: getAuthorIdentity(req),
+      recordPublication: dbService.recordPublication.bind(dbService)
+    })
+    res.status(response.status).json({ ...response.body, validation })
   } catch (error) {
     console.error("Error publishing batch:", error)
     res.status(500).json({
@@ -1710,71 +1788,25 @@ app.post("/publish", authenticateJWT, requireEditor, async (req, res) => {
       details: (error as Error).message
     })
   }
-})
-
-// Publication keys are `${id}_${mode}`. Contribution ids are uuids, which carry
-// no underscore, so the `_batch` suffix identifies a batch run unambiguously.
-const batchIdFromPublicationKey = (publicationKey: string): number | null => {
-  const suffix = "_batch"
-  if (!publicationKey.endsWith(suffix)) {
-    return null
-  }
-  // `Number("")` is 0, so an id-less key would otherwise parse as batch 0.
-  const raw = publicationKey.slice(0, -suffix.length)
-  const batchId = Number(raw)
-  return raw !== "" && Number.isInteger(batchId) && batchId > 0 ? batchId : null
-}
+}))
 
 // Poll publication status
-app.post("/publish_poll/:pub_id", authenticateJWT, requireEditor, async (req, res) => {
+app.post("/publish_poll/:pub_id", authenticateJWT, requireEditor, operator.track(async (req, res) => {
   try {
     const { pub_id } = req.params
     const pubRes = await fetch(
-      `${VOYAGES_SERVER_URL}/contrib/publication_status/${pub_id}`
+      `${VOYAGES_SERVER_URL}/contrib/publication_status/${encodeURIComponent(pub_id)}`,
+      { headers: { Authorization: SERVICE_AUTHORIZATION } }
     )
-    const pubState = await pubRes.json()
-    if (
-      pubRes.ok &&
-      pubState.status === "completed" &&
-      Array.isArray(pubState.contribution_ids)
-    ) {
-      try {
-        // Moving the contributions is only half of it: until the batch itself
-        // carries a date it stays on the pending list, still offering a Publish
-        // button for work that is already out. Upstream publishes a batch all
-        // or none, so both halves are recorded together or not at all.
-        //
-        // The key is `${id}_${mode}` (see /publish), so a batch run is the one
-        // ending in `_batch`; a single contribution has no batch to stamp.
-        //
-        // Whoever's poll observed the completion is recorded as the publisher.
-        // Publication is a background job with no identity of its own, and this
-        // is the closest thing to a human decision it has: the editor who
-        // pressed Publish is the one whose client keeps polling it.
-        const batchId = batchIdFromPublicationKey(pub_id)
-        const { updated, stamped } = await dbService.recordPublication(
-          pubState.contribution_ids,
-          batchId,
-          getAuthorIdentity(req)
-        )
-        console.log(
-          `Successfully updated ${updated} contributions to Published status`
-        )
-        if (stamped) {
-          console.log(`Marked batch ${batchId} as published`)
-        }
-      } catch (recordError) {
-        // The publication itself already happened and cannot be taken back, so
-        // refusing the caller here would cost them the status they asked for
-        // without undoing anything. The write is atomic, so what is lost is
-        // the whole record of it rather than half of one. Getting it back
-        // means publishing again, which upstream answers with the same
-        // publication: the response below still reports completion, so nothing
-        // polls a second time on its own.
-        console.error("Error recording the publication:", recordError)
-      }
-    }
-    res.status(pubRes.status).json(pubState)
+    const response = await reconcilePublicationResponse({
+      status: pubRes.status,
+      body: await pubRes.json(),
+      publicationKey: pub_id,
+      phase: "poll",
+      publishedBy: getAuthorIdentity(req),
+      recordPublication: dbService.recordPublication.bind(dbService)
+    })
+    res.status(response.status).json(response.body)
   } catch (error) {
     console.error("Error polling publication status:", error)
     res.status(500).json({
@@ -1782,7 +1814,7 @@ app.post("/publish_poll/:pub_id", authenticateJWT, requireEditor, async (req, re
       details: (error as Error).message
     })
   }
-})
+}))
 
 // Delete contribution
 // app.delete("/contributions/:id", authenticateJWT, async (req, res) => {
@@ -1891,6 +1923,7 @@ export const startServer = async () => {
     // Read the mode before connecting, so a typo fails immediately rather
     // than after the database is open.
     const migrationMode = readMigrationMode(process.env.MIGRATION_MODE)
+    if (migrationMode !== "job") validateServingConfig(process.env)
 
     // A mode that applies migrations can take a deployment from nothing to a
     // working database, so it makes sure there is one to connect to. `none`
@@ -1904,6 +1937,11 @@ export const startServer = async () => {
     console.log("Database initialized")
 
     if ((await prepareSchema(migrationMode)) === "done") {
+      const status = await migrationStatus()
+      console.log(`CONTRIB_MIGRATION_EVIDENCE ${JSON.stringify({
+        known: [...status.known].sort(),
+        applied: [...status.applied].sort()
+      })}`)
       // `job` mode: migrating is the whole task. Closing the connection lets
       // the process end on its own, so the exit code is the outcome.
       await AppDataSource.destroy()
@@ -1912,8 +1950,9 @@ export const startServer = async () => {
 
     // Create database service
     dbService = new DatabaseService()
+    mediaStorage = createMediaStorage(uploadDir)
     resolver = new DebouncedResolver(
-      new ApiBatchResolver(VOYAGES_API_DATA_URL, VOYAGES_API_AUTH_TOKEN),
+      new ApiBatchResolver(VOYAGES_API_DATA_URL, SERVICE_AUTHORIZATION),
       50
     )
 
@@ -1925,7 +1964,8 @@ export const startServer = async () => {
         getAuthorFromRequest,
         dbService,
         resolver,
-        uploadDir
+        uploadDir,
+        operator
       })
     )
 
@@ -1933,9 +1973,30 @@ export const startServer = async () => {
     // router) so it sees their errors too.
     app.use(errorHandler)
 
-    // Start Express server
-    app.listen(PORT, () => {
+    // Restore receipts before accepting traffic. A closed projected latch stays
+    // closed even when Kubernetes replaces this process.
+    await operator.initialize()
+    const privateServer = operator.enabled
+      ? operatorApp(operator, process.env.CONTRIB_OPERATOR_TOKEN!).listen(3001, "127.0.0.1")
+      : undefined
+    const server = app.listen(PORT, () => {
       console.log(`Server running on port ${PORT}`)
+    })
+    let shuttingDown = false
+    process.on("SIGTERM", () => {
+      if (shuttingDown) return
+      shuttingDown = true
+      void (async () => {
+        try {
+          await operator.drainForShutdown()
+          await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
+          privateServer?.close()
+          await AppDataSource.destroy()
+        } catch {
+          console.error("Contribution shutdown could not safely drain; no successful checkpoint claimed")
+          process.exit(1)
+        }
+      })()
     })
   } catch (error) {
     console.error("Failed to start server:", error)

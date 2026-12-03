@@ -1,5 +1,6 @@
 import { randomUUID } from "crypto"
 import { TrackedMappingErrors } from "../tools/importer"
+import { JOB_RETENTION_MS, isTerminal, terminalRecords, restoreTerminalRecords } from "./terminalJobs"
 
 /**
  * In-memory job manager for bulk-import operations.
@@ -9,7 +10,8 @@ import { TrackedMappingErrors } from "../tools/importer"
  * lazy eviction `JOB_RETENTION_MS` after it finished.
  *
  * Caveats:
- * - Jobs are lost on server restart.
+ * - Active work must drain before restart. Terminal receipts are checkpointed
+ *   by the operator before a planned replacement.
  * - This does not scale beyond a single process — clients that hit a different
  *   replica will get a 404 for jobs they started elsewhere.
  *
@@ -41,9 +43,11 @@ export interface JobState {
   failureReason?: string
 }
 
-const JOB_RETENTION_MS = 24 * 60 * 60 * 1000 // 24h after finishedAt
-
 const jobs = new Map<string, JobState>()
+
+export const activeImportCount = (): number => [...jobs.values()].filter((job) => !isTerminal(job)).length
+export const terminalImportJobs = (): JobState[] => terminalRecords(jobs)
+export const restoreImportJobs = (records: JobState[]): void => restoreTerminalRecords(jobs, records)
 
 const evictExpired = (now: number) => {
   for (const [id, job] of jobs) {
