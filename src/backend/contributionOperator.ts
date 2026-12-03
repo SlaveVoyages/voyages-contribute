@@ -35,6 +35,7 @@ export class ContributionOperator {
   private identity?: OperatorLatch
   private requests = new Map<Request, RequestState>()
   private checkpointReceipt: CheckpointReceipt | null = null
+  private checkpointIdentity?: Pick<OperatorLatch, "promotionId" | "generation">
   private checkpointValid = false
   private checkpointing = false
   private mutationSequence = 0
@@ -77,6 +78,7 @@ export class ContributionOperator {
       restoreImportJobs(restored.checkpoint.imports)
       restoreApprovalJobs(restored.checkpoint.approvals)
       this.checkpointReceipt = restored.receipt
+      this.checkpointIdentity = restored.checkpoint
       this.checkpointValid = !latch || this.matches(latch, restored.checkpoint)
     }
     this.identity = latch ?? undefined
@@ -181,6 +183,7 @@ export class ContributionOperator {
       })
       if (sequence !== this.mutationSequence) throw new Error("A publication poll overlapped the checkpoint; retry after it drains")
       this.checkpointReceipt = receipt
+      this.checkpointIdentity = latch
       this.checkpointValid = true
       return receipt
     } finally { this.checkpointing = false }
@@ -205,9 +208,12 @@ export class ContributionOperator {
       await new Promise((resolve) => setTimeout(resolve, 250))
     }
     const latch = this.latch()
-    // Also preserve receipts on a routine SIGTERM. This never opens or edits
-    // the durable latch, and pending work still cannot be checkpointed.
-    if (latch) await this.persistCheckpoint(latch, true)
+    // Keep the controller's exact receipt across an explicit checkpoint and
+    // restart. A poll/write invalidates it; a new generation needs a new save.
+    // Routine SIGTERM still preserves receipts without editing the latch.
+    const reusable = this.checkpointValid && this.checkpointReceipt && !this.checkpointing &&
+      this.matches(latch, this.checkpointIdentity)
+    if (latch && !reusable) await this.persistCheckpoint(latch, true)
   }
 }
 

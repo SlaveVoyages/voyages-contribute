@@ -44,11 +44,12 @@ const setup = async (closed = false, remote = async () => 0) => {
     writeFileSync(file, JSON.stringify({ ...identity, generation, closed }))
   latch(closed)
   let saved: OperationCheckpoint | null = null
+  const receipt = (value: OperationCheckpoint) => ({ key: "fixture.json", sha256: createHash("sha256").update(JSON.stringify(value)).digest("hex") })
   const store: CheckpointStore = {
-    load: vi.fn(async () => saved ? { checkpoint: saved, receipt: { key: "fixture.json", sha256: "fixture" } } : null),
+    load: vi.fn(async () => saved ? { checkpoint: saved, receipt: receipt(saved) } : null),
     save: vi.fn(async (value) => {
       saved = structuredClone(value)
-      return { key: "fixture.json", sha256: "fixture" }
+      return receipt(saved)
     })
   }
   const operator = new ContributionOperator(file, store, remote)
@@ -207,6 +208,37 @@ test("SIGTERM drain preserves terminal receipts even when the durable latch was 
   await operator.drainForShutdown()
   expect(store.save).toHaveBeenCalledOnce()
   expect(await operator.status()).toMatchObject({ closed: true, checkpointReady: true })
+})
+
+test("explicit checkpoint survives SIGTERM and replacement with its exact recorded receipt", async () => {
+  const { operator, store, file } = await setup(true)
+  const job = createJob({ entityName: "Voyage", filename: "fixture.csv", author: "fixture" })
+  failJob(job.jobId, "fixture terminal result")
+  const recorded = await operator.checkpoint(identity)
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1_000)
+  await operator.drainForShutdown()
+  expect(store.save).toHaveBeenCalledOnce()
+  __resetJobsForTests()
+  const replacement = new ContributionOperator(file, store)
+  await replacement.initialize()
+  expect(await replacement.status()).toMatchObject({ closed: true, checkpointReady: true, checkpoint: recorded })
+  expect(getJob(job.jobId)?.failureReason).toBe("fixture terminal result")
+})
+
+test("shutdown replaces a prior checkpoint after a generation change or a publication poll", async () => {
+  const { operator, store, latch } = await setup(true)
+  await operator.checkpoint(identity)
+  latch(true, "next-generation")
+  operator.quiesce({ ...identity, generation: "next-generation" })
+  await operator.drainForShutdown()
+  expect(store.save).toHaveBeenCalledTimes(2)
+  expect(vi.mocked(store.save).mock.calls[1][0].generation).toBe("next-generation")
+  const app = express().use(operator.guard)
+  app.post("/publish_poll/:id", operator.track((_req, res) => res.json({ status: "completed" })))
+  const base = await listen(app)
+  expect((await fetch(`${base}/publish_poll/fixture`, { method: "POST" })).status).toBe(200)
+  await operator.drainForShutdown()
+  expect(store.save).toHaveBeenCalledTimes(3)
 })
 
 test("a publication poll during S3 save invalidates the checkpoint instead of claiming a drained snapshot", async () => {
