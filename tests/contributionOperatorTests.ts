@@ -241,6 +241,22 @@ test("shutdown replaces a prior checkpoint after a generation change or a public
   expect(store.save).toHaveBeenCalledTimes(3)
 })
 
+test("a checkpoint from the previous generation cannot authorize reopening", async () => {
+  const { operator, latch } = await setup(true)
+  await operator.checkpoint(identity)
+  const next = { ...identity, generation: "next-generation" }
+  latch(true, next.generation)
+  operator.quiesce(next)
+  expect((await operator.status()).checkpointReady).toBe(false)
+  latch(false, next.generation)
+  expect(() => operator.reopen(next)).toThrow("matching open latch and restored checkpoint")
+  latch(true, next.generation)
+  await operator.checkpoint(next)
+  latch(false, next.generation)
+  operator.reopen(next)
+  expect((await operator.status()).closed).toBe(false)
+})
+
 test("a publication poll during S3 save invalidates the checkpoint instead of claiming a drained snapshot", async () => {
   const { operator, store } = await setup(true)
   let release!: () => void
