@@ -147,7 +147,7 @@ export class ContributionOperator {
       activeWrites: this.requests.size,
       activePublications: remote + [...this.requests.values()].filter((request) => request.publication).length,
       publicationWorkersVerified: this.enabled,
-      checkpointReady: this.checkpointValid && !this.checkpointing,
+      checkpointReady: this.checkpointValid && !this.checkpointing && this.matches(latch, this.checkpointIdentity),
       checkpoint: this.checkpointReceipt
     }
   }
@@ -192,7 +192,7 @@ export class ContributionOperator {
   reopen(identity: unknown): void {
     const latch = this.latch()
     if (!this.initialized || !latch || latch.closed || !this.matches(latch, identity) ||
-      !this.matches(latch, this.identity) || !this.checkpointValid || this.checkpointing) {
+      !this.matches(latch, this.identity) || !this.matches(latch, this.checkpointIdentity) || !this.checkpointValid || this.checkpointing) {
       throw new Error("Reopening requires the matching open latch and restored checkpoint")
     }
     this.locallyClosed = false
